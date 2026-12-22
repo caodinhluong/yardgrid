@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: yardgrid-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-yardgrid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yardgrid_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-yardgrid}
+    ports:
+      - "${POSTGRES_PORT:-5437}:5432"
+    volumes:
+      - yardgrid_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-yardgrid} -d ${POSTGRES_DB:-yardgrid}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    container_name: yardgrid-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      API_PORT: 8082
+      DATABASE_URL: postgres://${POSTGRES_USER:-yardgrid}:${POSTGRES_PASSWORD:-yardgrid_dev}@postgres:5432/${POSTGRES_DB:-yardgrid}
+      AUTO_SEED: "true"
+      RUST_LOG: info
+    ports:
+      - "${API_PORT:-8082}:8082"
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8082}
+    container_name: yardgrid-web
+    depends_on:
+      - api
+    ports:
+      - "${WEB_PORT:-5175}:80"
+
+volumes:
+  yardgrid_pgdata:
