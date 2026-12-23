@@ -4,7 +4,7 @@ use crate::models::{DemDetInvoice, DemDetLine};
 /// - Dry containers: 5 free days | Reefer containers: 3 free days | Hazmat: 3 free days
 /// - Progressive daily rates after free time (days 1-5, days 6-10, days 11+)
 /// - Reefer live power & temperature monitoring surcharge ($45/day from Day 1)
-/// - RTG Crane lift fee ($30) + extra rehandling shift fee ($25 per buried move)
+/// - RTG Crane lift fee ($30 for 20ft / $40 for 40ft) + extra rehandling shift fee ($25 per buried move)
 pub fn calculate_demdet(
     size_ft: i32,
     cargo_type: &str,
@@ -93,7 +93,10 @@ pub fn calculate_demdet(
     let rehandling_fee = (rehandling_moves as f64) * 25.0;
     if rehandling_moves > 0 {
         lines.push(DemDetLine {
-            label: format!("Crane Rehandling / Shifting ({} blocking moves)", rehandling_moves),
+            label: format!(
+                "Crane Rehandling / Shifting ({} blocking moves)",
+                rehandling_moves
+            ),
             days: rehandling_moves as i32,
             rate_usd: 25.0,
             subtotal_usd: rehandling_fee,
@@ -131,7 +134,7 @@ mod tests {
 
     #[test]
     fn overdue_reefer_with_rehandling_computes_all_tiers_and_power() {
-        // 15 days dwell, REEFER 40ft (3 free -> 12 chargeable: 5*55 + 5*85 + 2*130 = 275+425+260 = 960)
+        // 15 days dwell, REEFER 40ft (3 free -> 12 chargeable: 5*55 + 5*85 + 2*130 = 960)
         // Power: 15 * 45 = 675 | Lift: 40 | 2 rehandling shifts: 50 | Total = 1725
         let inv = calculate_demdet(40, "REEFER", 15, 2);
         assert_eq!(inv.chargeable_days, 12);
@@ -139,5 +142,36 @@ mod tests {
         assert_eq!(inv.reefer_power_usd, 675.0);
         assert_eq!(inv.rehandling_fee_usd, 50.0);
         assert_eq!(inv.total_usd, 1725.0);
+    }
+
+    #[test]
+    fn hazmat_20ft_applies_135_pct_surcharge_and_30_usd_lift() {
+        // 6 days dwell, HAZMAT 20ft (3 free -> 3 chargeable: 3 * round(35*1.35=47.25 -> 47) = 141)
+        // Lift: 30 | Total = 171
+        let inv = calculate_demdet(20, "HAZMAT", 6, 0);
+        assert_eq!(inv.free_days, 3);
+        assert_eq!(inv.chargeable_days, 3);
+        assert_eq!(inv.demurrage_usd, 141.0);
+        assert_eq!(inv.gate_lift_fee_usd, 30.0);
+        assert_eq!(inv.total_usd, 171.0);
+    }
+
+    #[test]
+    fn clamps_zero_or_negative_dwell_days_to_one() {
+        let inv = calculate_demdet(20, "REEFER", 0, 0);
+        assert_eq!(inv.dwell_days, 1);
+        assert_eq!(inv.reefer_power_usd, 45.0);
+        assert_eq!(inv.total_usd, 75.0);
+    }
+
+    #[test]
+    fn dry_20ft_long_dwell_crosses_all_three_progressive_tiers() {
+        // 18 days dwell, DRY 20ft (5 free -> 13 chargeable: 5*35 + 5*55 + 3*85 = 175 + 275 + 255 = 705)
+        // Lift: 30 | Total = 735
+        let inv = calculate_demdet(20, "DRY", 18, 0);
+        assert_eq!(inv.chargeable_days, 13);
+        assert_eq!(inv.demurrage_usd, 705.0);
+        assert_eq!(inv.total_usd, 735.0);
+        assert_eq!(inv.lines.len(), 4); // 3 demurrage tiers + 1 lift
     }
 }

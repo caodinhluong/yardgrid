@@ -1,12 +1,14 @@
-name: CI
+name: YardGrid v2.0 CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
-  api-rust:
+  rust-unit-and-lint:
+    name: Layer 1 — Rust Unit Tests & Clippy
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -14,10 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --verbose
-      - run: cargo build --release
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/api
+      - name: Clippy lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --lib -- --nocapture
 
-  web-react:
+  web-component-and-build:
+    name: Layer 2 — React Component Tests & Production Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -27,6 +37,66 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
-      - run: npm run typecheck
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+      - run: npm test
       - run: npm run build
+
+  postgres-integration-stress-e2e:
+    name: Layers 3, 4 & 5 — Real Postgres Integration, Stress & Chromium E2E
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: yardgrid
+          POSTGRES_PASSWORD: yardgrid_dev
+          POSTGRES_DB: yardgrid
+        ports:
+          - 5437:5432
+        options: >-
+          --health-cmd="pg_isready -U yardgrid -d yardgrid"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgres://yardgrid:yardgrid_dev@127.0.0.1:5437/yardgrid
+      JWT_SECRET: yardgrid-ci-jwt-secret
+      API_PORT: 8082
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/api
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Layer 3 — Real PostgreSQL 16 Integration Tests
+        working-directory: apps/api
+        run: cargo test --test integration -- --test-threads=1 --nocapture
+
+      - name: Layer 4 — High-Concurrency Race & Stress Tests
+        working-directory: apps/api
+        run: cargo test --test stress -- --test-threads=1 --nocapture
+
+      - name: Build API binary & Web dist for E2E
+        run: |
+          cd apps/api && cargo build --bin yardgrid-api
+          cd ../web && npm ci && npx playwright install chromium && npm run build
+
+      - name: Layer 5 — Real Browser Full-Stack E2E
+        run: |
+          psql "$DATABASE_URL" -c "TRUNCATE TABLE audit_logs, reefer_readings, yard_movements, containers, yard_blocks, users CASCADE;" || true
+          ./apps/api/target/debug/yardgrid-api &
+          API_PID=$!
+          (cd apps/web && npm run preview) &
+          WEB_PID=$!
+          trap "kill $API_PID $WEB_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8082/health && break; sleep 1; done
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:5175 && break; sleep 1; done
+          cd apps/web && CHROMIUM_EXECUTABLE_PATH="" npx playwright test

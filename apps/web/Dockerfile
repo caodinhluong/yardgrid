@@ -3,6 +3,7 @@ WORKDIR /app
 ARG VITE_API_URL=http://localhost:8082
 ENV VITE_API_URL=${VITE_API_URL}
 COPY package.json tsconfig.json vite.config.ts index.html ./
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 RUN npm install
 COPY src ./src
 RUN npm run build

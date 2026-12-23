@@ -1,6 +1,8 @@
 node_modules/
 dist/
 target/
+test-results/
+playwright-report/
 .env
 .env.local
 *.log

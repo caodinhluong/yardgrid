@@ -1,4 +1,4 @@
-import { Flame, Snowflake } from 'lucide-react';
+import { Flame, Lock, Snowflake, Thermometer } from 'lucide-react';
 import type { ContainerRecord, YardBlock } from '../api.js';
 
 interface Props {
@@ -6,6 +6,7 @@ interface Props {
   bay: number;
   containers: ContainerRecord[];
   selectedContainerId: string | null;
+  highlightedIds?: Set<string>;
   onSelectContainer: (c: ContainerRecord) => void;
 }
 
@@ -21,13 +22,14 @@ const LINE_COLORS: Record<string, string> = {
 
 /**
  * Interactive RTG Crane Bay Cross-Section View (Rows x Tiers 4 down to 1).
- * Clicking any buried container triggers live Rehandling Move Planning & DEM/DET Billing preview.
+ * Surfaces Customs Hold locks, Reefer Excursion telemetry alerts, and top-of-stack markers.
  */
 export function BayElevationView({
   block,
   bay,
   containers,
   selectedContainerId,
+  highlightedIds,
   onSelectContainer,
 }: Props) {
   if (!block) return null;
@@ -36,9 +38,12 @@ export function BayElevationView({
   const rows = Array.from({ length: block.rows }, (_, i) => i + 1);
 
   const lookup = new Map<string, ContainerRecord>();
+  const topTierByRow = new Map<number, number>();
   for (const c of containers) {
     if (c.blockCode === block.code && c.bay === bay && c.rowNum && c.tier) {
       lookup.set(`${c.rowNum}:${c.tier}`, c);
+      const curTop = topTierByRow.get(c.rowNum) ?? 0;
+      if (c.tier > curTop) topTierByRow.set(c.rowNum, c.tier);
     }
   }
 
@@ -50,7 +55,7 @@ export function BayElevationView({
             Bay Cross-Section Elevation — Block {block.code} · Bay {String(bay).padStart(2, '0')}
           </h3>
           <p className="text-xs text-slate-400">
-            Click any container (especially Tier 1 buried stacks) to compute RTG rehandling moves &amp; DEM/DET fees
+            Click any container to inspect RTG rehandling moves, Customs Hold status, manual relocate &amp; DEM/DET fees
           </p>
         </div>
         <span className="font-mono text-xs text-emerald-400">
@@ -71,7 +76,7 @@ export function BayElevationView({
                   return (
                     <div
                       key={`${row}-${tier}`}
-                      className="h-16 rounded-lg border border-dashed border-slate-800/80 bg-slate-950/40 flex items-center justify-center font-mono text-[10px] text-slate-600"
+                      className="h-[72px] rounded-lg border border-dashed border-slate-800/80 bg-slate-950/40 flex items-center justify-center font-mono text-[10px] text-slate-600"
                     >
                       R{row}·T{tier}
                     </div>
@@ -84,30 +89,66 @@ export function BayElevationView({
                 );
                 const overdue = dwellDays > (c.cargoType === 'DRY' ? 5 : 3);
                 const selected = c.id === selectedContainerId;
+                const highlighted = highlightedIds?.has(c.id) ?? false;
+                const isTop = topTierByRow.get(row) === tier;
 
                 return (
                   <button
                     key={c.id}
                     type="button"
+                    data-testid={`slot-${c.containerNo}`}
                     onClick={() => onSelectContainer(c)}
-                    className={`h-16 rounded-lg border px-2.5 py-1.5 text-left transition-all ${
+                    className={`h-[72px] rounded-lg border px-2.5 py-1.5 text-left transition-all flex flex-col justify-between ${
                       LINE_COLORS[c.shippingLine] || 'border-slate-700 bg-slate-800/80'
-                    } ${selected ? 'ring-2 ring-emerald-400 scale-[1.02]' : 'hover:brightness-110'}`}
+                    } ${
+                      selected
+                        ? 'ring-2 ring-emerald-400 scale-[1.02]'
+                        : highlighted
+                          ? 'ring-2 ring-yellow-400'
+                          : 'hover:brightness-110'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-mono text-[11px] font-bold text-white truncate">
                         {c.containerNo}
                       </span>
-                      {c.cargoType === 'REEFER' && <Snowflake className="h-3 w-3 text-sky-300 shrink-0" />}
-                      {c.cargoType === 'HAZMAT' && <Flame className="h-3 w-3 text-amber-300 shrink-0" />}
+                      <div className="flex items-center gap-1 shrink-0">
+                        {c.onHold && (
+                          <span
+                            title={c.holdReason || 'Customs Hold'}
+                            className="inline-flex items-center rounded bg-amber-500/25 px-1 py-0.5 text-[9px] font-bold text-amber-300"
+                          >
+                            <Lock className="h-2.5 w-2.5 mr-0.5" /> HOLD
+                          </span>
+                        )}
+                        {c.cargoType === 'REEFER' && <Snowflake className="h-3 w-3 text-sky-300" />}
+                        {c.cargoType === 'HAZMAT' && <Flame className="h-3 w-3 text-amber-300" />}
+                      </div>
                     </div>
-                    <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-slate-300">
+
+                    <div className="flex items-center justify-between font-mono text-[10px] text-slate-300">
                       <span>
-                        {c.sizeFt}ft · {c.weightTons.toFixed(1)}t
+                        {c.sizeFt}ft · {c.weightTons.toFixed(1)}t · EDT {c.expectedPickupDays}d
                       </span>
                       <span className={overdue ? 'font-bold text-rose-300' : 'text-slate-400'}>
                         {dwellDays}d
                       </span>
+                    </div>
+
+                    <div className="flex items-center justify-between font-mono text-[9px]">
+                      {c.cargoType === 'REEFER' && c.lastTempC !== null ? (
+                        <span
+                          className={`inline-flex items-center gap-0.5 ${
+                            c.tempAlert ? 'font-bold text-rose-300' : 'text-sky-300'
+                          }`}
+                        >
+                          <Thermometer className="h-2.5 w-2.5" />
+                          {c.lastTempC.toFixed(1)}°C {c.tempAlert ? 'ALERT' : ''}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">{c.shippingLine}</span>
+                      )}
+                      {isTop && <span className="text-emerald-400/90">TOP</span>}
                     </div>
                   </button>
                 );

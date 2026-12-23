@@ -1,10 +1,9 @@
 use std::collections::HashMap;
-use uuid::Uuid;
 
 use crate::models::{ContainerRecord, RehandlingMove, SlotRecommendation, YardBlock, YardSlot};
 
 /// Builds a map of (block_code, bay, row_num) -> sorted stack of containers from tier 1..max_tier
-fn build_stacks(
+pub(crate) fn build_stacks(
     in_yard: &[ContainerRecord],
 ) -> HashMap<(String, i32, i32), Vec<ContainerRecord>> {
     let mut stacks: HashMap<(String, i32, i32), Vec<ContainerRecord>> = HashMap::new();
@@ -69,6 +68,86 @@ pub fn check_stack_legality(
         }
     }
     Ok(next_tier)
+}
+
+/// Validates a manual RTG crane relocation of a single container to `(dest_block, dest_bay, dest_row)`.
+/// Enforces:
+/// 1. Container must be IN_YARD with active coordinates.
+/// 2. Container MUST be the top tier of its current stack (cannot teleport buried containers).
+/// 3. Destination stack must be distinct, in bounds, and satisfy all physical stacking constraints.
+pub fn validate_manual_relocate(
+    blocks: &[YardBlock],
+    in_yard: &[ContainerRecord],
+    target: &ContainerRecord,
+    dest_block_code: &str,
+    dest_bay: i32,
+    dest_row: i32,
+) -> Result<YardSlot, String> {
+    if target.status != "IN_YARD" {
+        return Err("Container is not currently IN_YARD".to_string());
+    }
+    let (Some(cur_block), Some(cur_bay), Some(cur_row), Some(cur_tier)) =
+        (&target.block_code, target.bay, target.row_num, target.tier)
+    else {
+        return Err("Container has no active yard coordinates".to_string());
+    };
+
+    if cur_block.eq_ignore_ascii_case(dest_block_code)
+        && cur_bay == dest_bay
+        && cur_row == dest_row
+    {
+        return Err("Destination stack matches current container stack".to_string());
+    }
+
+    let stacks = build_stacks(in_yard);
+    let src_stack = stacks
+        .get(&(cur_block.clone(), cur_bay, cur_row))
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let max_tier_in_stack = src_stack
+        .iter()
+        .filter_map(|c| c.tier)
+        .max()
+        .unwrap_or(cur_tier);
+    if cur_tier < max_tier_in_stack {
+        let blockers = max_tier_in_stack - cur_tier;
+        return Err(format!(
+            "Cannot manually relocate buried container {} (T{} under {} upper tier(s))",
+            target.container_no, cur_tier, blockers
+        ));
+    }
+
+    let dest_block = blocks
+        .iter()
+        .find(|b| b.code.eq_ignore_ascii_case(dest_block_code))
+        .ok_or_else(|| format!("Unknown destination block '{}'", dest_block_code))?;
+
+    if dest_bay < 1 || dest_bay > dest_block.bays || dest_row < 1 || dest_row > dest_block.rows {
+        return Err(format!(
+            "Destination {}-{:02}-{:02} is outside block bounds ({} bays x {} rows)",
+            dest_block.code, dest_bay, dest_row, dest_block.bays, dest_block.rows
+        ));
+    }
+
+    let dest_stack = stacks
+        .get(&(dest_block.code.clone(), dest_bay, dest_row))
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+
+    let dest_tier = check_stack_legality(
+        dest_block,
+        dest_stack,
+        target.size_ft,
+        &target.cargo_type,
+        target.weight_tons,
+    )?;
+
+    Ok(YardSlot {
+        block_code: dest_block.code.clone(),
+        bay: dest_bay,
+        row_num: dest_row,
+        tier: dest_tier,
+    })
 }
 
 /// Expected Departure Time (EDT) + Yard Stability Heuristic Slot Optimizer:
@@ -211,11 +290,9 @@ pub fn plan_rehandling_moves(
         .into_iter()
         .filter(|c| c.tier.unwrap_or(0) > t_tier)
         .collect();
-    blockers.sort_by(|a, b| b.tier.unwrap_or(0).cmp(&a.tier.unwrap_or(0)));
+    blockers.sort_by_key(|a| std::cmp::Reverse(a.tier.unwrap_or(0)));
 
     let mut moves = Vec::new();
-    let block_map: HashMap<&str, &YardBlock> =
-        blocks.iter().map(|b| (b.code.as_str(), b)).collect();
 
     for (idx, blocker) in blockers.into_iter().enumerate() {
         let from_slot = YardSlot {
@@ -275,7 +352,6 @@ pub fn plan_rehandling_moves(
         }
 
         let Some((_, to_slot)) = best_dest else {
-            let _ = block_map;
             return Err(format!(
                 "Yard capacity full: no legal relocation slot available for blocking container {}",
                 blocker.container_no
@@ -308,23 +384,24 @@ pub fn plan_rehandling_moves(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_helpers {
     use super::*;
     use chrono::Utc;
+    use uuid::Uuid;
 
-    fn mk_block(code: &str, reefer: bool, hazmat: bool) -> YardBlock {
+    pub fn mk_block(code: &str, bays: i32, rows: i32, max_tiers: i32, reefer: bool, hazmat: bool) -> YardBlock {
         YardBlock {
             code: code.to_string(),
             name: format!("Block {}", code),
-            bays: 3,
-            rows: 3,
-            max_tiers: 4,
+            bays,
+            rows,
+            max_tiers,
             has_reefer_plugs: reefer,
             allow_hazmat: hazmat,
         }
     }
 
-    fn mk_container(
+    pub fn mk_container(
         no: &str,
         size: i32,
         cargo: &str,
@@ -345,29 +422,60 @@ mod tests {
             row_num: Some(slot.2),
             tier: Some(slot.3),
             status: "IN_YARD".to_string(),
+            on_hold: false,
+            hold_reason: None,
+            reefer_setpoint_c: if cargo == "REEFER" { Some(-18.0) } else { None },
+            last_temp_c: if cargo == "REEFER" { Some(-18.0) } else { None },
+            temp_alert: false,
             gate_in_at: Utc::now(),
             gate_out_at: None,
             total_billed_usd: 0.0,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::*;
+    use super::*;
 
     #[test]
-    fn enforces_reefer_plug_and_size_compatibility_constraints() {
-        let dry_block = mk_block("A", false, false);
-        let reefer_block = mk_block("B", true, false);
-        let base_40 = mk_container("MSKU1000001", 40, "DRY", 22.0, 6, ("A", 1, 1, 1));
+    fn enforces_all_four_maritime_stacking_physics_rules() {
+        let dry_block = mk_block("A", 3, 3, 4, false, false);
+        let reefer_block = mk_block("B", 3, 3, 4, true, false);
+        let haz_block = mk_block("C", 3, 3, 2, false, true);
+        let hybrid_block = mk_block("H", 2, 2, 4, true, true);
 
+        let base_40 = mk_container("MSKU1000001", 40, "DRY", 20.0, 6, ("A", 1, 1, 1));
+        let reefer_base = mk_container("MNBU1000001", 40, "REEFER", 22.0, 4, ("H", 1, 1, 1));
+
+        // 1. Reefer plugs & IMO hazmat certification
         assert!(check_stack_legality(&dry_block, &[], 40, "REEFER", 20.0).is_err());
         assert!(check_stack_legality(&reefer_block, &[], 40, "REEFER", 20.0).is_ok());
-        assert!(check_stack_legality(&dry_block, &[base_40], 20, "DRY", 15.0).is_err());
+        assert!(check_stack_legality(&dry_block, &[], 20, "HAZMAT", 18.0).is_err());
+        assert!(check_stack_legality(&haz_block, &[], 20, "HAZMAT", 18.0).is_ok());
+
+        // 2. 20ft vs 40ft corner-casting mismatch
+        assert!(check_stack_legality(&dry_block, std::slice::from_ref(&base_40), 20, "DRY", 15.0).is_err());
+
+        // 3. Heavy-on-light >6t stability violation
+        assert!(check_stack_legality(&dry_block, std::slice::from_ref(&base_40), 40, "DRY", 26.5).is_err());
+        assert!(check_stack_legality(&dry_block, &[base_40], 40, "DRY", 26.0).is_ok());
+
+        // 4. IMO Hazmat + Reefer segregation
+        assert!(check_stack_legality(&hybrid_block, &[reefer_base], 40, "HAZMAT", 20.0).is_err());
+
+        // 5. Max tier overflow
+        let h1 = mk_container("HLXU1000001", 20, "HAZMAT", 18.0, 4, ("C", 1, 1, 1));
+        let h2 = mk_container("HLXU1000002", 20, "HAZMAT", 16.0, 3, ("C", 1, 1, 2));
+        assert!(check_stack_legality(&haz_block, &[h1, h2], 20, "HAZMAT", 15.0).is_err());
     }
 
     #[test]
     fn edt_optimizer_stacks_earlier_pickup_on_top_of_later_pickup() {
-        let blocks = vec![mk_block("A", false, false)];
+        let blocks = vec![mk_block("A", 3, 3, 4, false, false)];
         let late_c = mk_container("MSKU1000001", 40, "DRY", 24.0, 10, ("A", 1, 1, 1));
 
-        // Incoming 40ft lighter container departing in 2 days should prefer stacking ON TOP of 10-day container!
         let rec = recommend_grounding_slot(&blocks, &[late_c], 40, "DRY", 18.0, 2).unwrap();
         assert_eq!(rec.slot.block_code, "A");
         assert_eq!(rec.slot.bay, 1);
@@ -377,20 +485,63 @@ mod tests {
     }
 
     #[test]
+    fn dry_container_avoids_specialty_reefer_and_hazmat_blocks() {
+        let blocks = vec![
+            mk_block("B", 2, 2, 4, true, false),
+            mk_block("C", 2, 2, 3, false, true),
+            mk_block("A", 2, 2, 4, false, false),
+        ];
+        let rec = recommend_grounding_slot(&blocks, &[], 40, "DRY", 20.0, 4).unwrap();
+        assert_eq!(rec.slot.block_code, "A");
+    }
+
+    #[test]
     fn rehandling_planner_relocates_two_blocking_containers_top_down() {
-        let blocks = vec![mk_block("A", false, false)];
+        let blocks = vec![mk_block("A", 3, 3, 4, false, false)];
         let bottom = mk_container("MSKU1000001", 40, "DRY", 24.0, 1, ("A", 1, 1, 1));
         let mid = mk_container("MSCU2000002", 40, "DRY", 20.0, 5, ("A", 1, 1, 2));
         let top = mk_container("CMAU3000003", 40, "DRY", 16.0, 7, ("A", 1, 1, 3));
 
-        let moves = plan_rehandling_moves(&blocks, &[bottom.clone(), mid.clone(), top.clone()], &bottom)
+        let moves = plan_rehandling_moves(&blocks, &[bottom.clone(), mid, top], &bottom)
             .expect("should plan 2 moves");
         assert_eq!(moves.len(), 2);
-        // Must move Tier 3 (top) BEFORE Tier 2 (mid)!
         assert_eq!(moves[0].container_no, "CMAU3000003");
         assert_eq!(moves[1].container_no, "MSCU2000002");
-        // Both moves stay in same bay (Bay 1) to minimize RTG crane travel!
         assert_eq!(moves[0].to_slot.bay, 1);
         assert_eq!(moves[1].to_slot.bay, 1);
+    }
+
+    #[test]
+    fn manual_relocate_rejects_buried_and_accepts_top_of_stack() {
+        let blocks = vec![mk_block("A", 3, 3, 4, false, false)];
+        let bottom = mk_container("MSKU1000001", 40, "DRY", 24.0, 1, ("A", 1, 1, 1));
+        let top = mk_container("CMAU3000003", 40, "DRY", 16.0, 5, ("A", 1, 1, 2));
+        let yard = vec![bottom.clone(), top.clone()];
+
+        // Buried bottom container cannot relocate directly
+        let buried_err = validate_manual_relocate(&blocks, &yard, &bottom, "A", 1, 2).unwrap_err();
+        assert!(buried_err.contains("buried"));
+
+        // Moving to same stack is rejected
+        assert!(validate_manual_relocate(&blocks, &yard, &top, "A", 1, 1).is_err());
+
+        // Top container relocating to open A-01-02 succeeds at Tier 1
+        let dest = validate_manual_relocate(&blocks, &yard, &top, "A", 1, 2).expect("legal move");
+        assert_eq!(dest.block_code, "A");
+        assert_eq!(dest.bay, 1);
+        assert_eq!(dest.row_num, 2);
+        assert_eq!(dest.tier, 1);
+    }
+
+    #[test]
+    fn returns_none_and_error_when_yard_has_zero_legal_capacity() {
+        let tiny_block = vec![mk_block("A", 1, 1, 2, false, false)];
+        let c1 = mk_container("MSKU1000001", 40, "DRY", 24.0, 1, ("A", 1, 1, 1));
+        let c2 = mk_container("MSCU2000002", 40, "DRY", 20.0, 4, ("A", 1, 1, 2));
+        let full_yard = vec![c1.clone(), c2];
+
+        assert!(recommend_grounding_slot(&tiny_block, &full_yard, 40, "DRY", 18.0, 2).is_none());
+        let err = plan_rehandling_moves(&tiny_block, &full_yard, &c1).unwrap_err();
+        assert!(err.contains("capacity full"));
     }
 }

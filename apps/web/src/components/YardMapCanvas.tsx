@@ -6,6 +6,7 @@ interface Props {
   containers: ContainerRecord[];
   selectedBay: { blockCode: string; bay: number };
   recommendedSlot: YardSlot | null;
+  highlightedIds?: Set<string>;
   onSelectBay: (blockCode: string, bay: number) => void;
 }
 
@@ -24,15 +25,16 @@ const CELL_GAP = 6;
 const BLOCK_GAP = 26;
 
 /**
- * High-DPI HTML5 2D Canvas Top-Down Container Yard Map.
- * Renders Blocks A/B/C x Bays x Rows with stack-height heat shading, overdue demurrage indicators,
- * specialty block badges (Reefer / Hazmat), and interactive Bay selection.
+ * High-DPI HTML5 2D Canvas Top-Down Container Yard Map (v2.0).
+ * Renders Blocks A/B/C x Bays x Rows with stack-height heat shading, overdue demurrage dots,
+ * Customs Hold badges, Reefer Excursion alerts, search highlight rings, and interactive Bay selection.
  */
 export function YardMapCanvas({
   blocks,
   containers,
   selectedBay,
   recommendedSlot,
+  highlightedIds,
   onSelectBay,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -108,7 +110,6 @@ export function YardMapCanvas({
         const colX = cursorX + 12 + (bay - 1) * (CELL_W + CELL_GAP);
         const isSelectedBay = selectedBay.blockCode === block.code && selectedBay.bay === bay;
 
-        // Highlight active bay column
         if (isSelectedBay) {
           ctx.fillStyle = 'rgba(16, 185, 129, 0.08)';
           ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)';
@@ -119,7 +120,6 @@ export function YardMapCanvas({
           ctx.stroke();
         }
 
-        // Bay label
         ctx.fillStyle = isSelectedBay ? '#34d399' : '#64748b';
         ctx.font = '600 10px monospace';
         ctx.fillText(`BAY ${String(bay).padStart(2, '0')}`, colX + 10, 68);
@@ -138,21 +138,21 @@ export function YardMapCanvas({
             '#0d6e6e', // 3
             '#065f46', // 4 (full stack)
           ];
-          ctx.fillStyle = fillByHeight[Math.min(height, 4)]!;
-          ctx.strokeStyle =
+          const isRecommended =
             recommendedSlot &&
             recommendedSlot.blockCode === block.code &&
             recommendedSlot.bay === bay &&
-            recommendedSlot.rowNum === row
+            recommendedSlot.rowNum === row;
+          const isHighlighted =
+            highlightedIds && highlightedIds.size > 0 && stack.some((c) => highlightedIds.has(c.id));
+
+          ctx.fillStyle = fillByHeight[Math.min(height, 4)]!;
+          ctx.strokeStyle = isHighlighted
+            ? '#facc15'
+            : isRecommended
               ? '#34d399'
               : '#334155';
-          ctx.lineWidth =
-            recommendedSlot &&
-            recommendedSlot.blockCode === block.code &&
-            recommendedSlot.bay === bay &&
-            recommendedSlot.rowNum === row
-              ? 2.4
-              : 1;
+          ctx.lineWidth = isHighlighted || isRecommended ? 2.4 : 1;
 
           ctx.beginPath();
           ctx.roundRect(colX, cellY, CELL_W, CELL_H, 6);
@@ -169,7 +169,7 @@ export function YardMapCanvas({
             ctx.font = '500 9.5px monospace';
             ctx.fillText(`${top.sizeFt}ft`, colX + 7, cellY + 30);
 
-            // Overdue demurrage warning dot
+            // Overdue demurrage dot (top-right)
             const hasOverdue = stack.some((c) => {
               const dwell = (Date.now() - new Date(c.gateInAt).getTime()) / 86_400_000;
               return dwell > (c.cargoType === 'DRY' ? 5 : 3);
@@ -177,8 +177,27 @@ export function YardMapCanvas({
             if (hasOverdue) {
               ctx.fillStyle = '#f43f5e';
               ctx.beginPath();
-              ctx.arc(colX + CELL_W - 8, cellY + 9, 4, 0, Math.PI * 2);
+              ctx.arc(colX + CELL_W - 8, cellY + 9, 3.8, 0, Math.PI * 2);
               ctx.fill();
+            }
+
+            // Customs Hold amber badge (bottom-right)
+            const hasHold = stack.some((c) => c.onHold);
+            if (hasHold) {
+              ctx.fillStyle = '#f59e0b';
+              ctx.fillRect(colX + CELL_W - 14, cellY + CELL_H - 12, 9, 7);
+            }
+
+            // Reefer thermal excursion alert indicator (middle-right cyan/pink ring)
+            const hasTempAlert = stack.some((c) => c.tempAlert);
+            if (hasTempAlert) {
+              ctx.fillStyle = '#38bdf8';
+              ctx.strokeStyle = '#f43f5e';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(colX + CELL_W - 8, cellY + 21, 3.8, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
             }
           } else {
             ctx.fillStyle = '#475569';
@@ -192,7 +211,7 @@ export function YardMapCanvas({
     }
 
     hitBoxesRef.current = hitBoxes;
-  }, [blocks, containers, selectedBay, recommendedSlot]);
+  }, [blocks, containers, selectedBay, recommendedSlot, highlightedIds]);
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -208,7 +227,12 @@ export function YardMapCanvas({
 
   return (
     <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#090f1d] p-3">
-      <canvas ref={canvasRef} onClick={handleClick} className="cursor-pointer block" />
+      <canvas
+        ref={canvasRef}
+        data-testid="yard-map-canvas"
+        onClick={handleClick}
+        className="cursor-pointer block"
+      />
     </div>
   );
 }

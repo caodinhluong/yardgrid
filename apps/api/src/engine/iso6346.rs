@@ -11,7 +11,7 @@ fn char_value(ch: char) -> Option<u32> {
     // ISO 6346 assigns A=10, skipping multiples of 11 (11, 22, 33)
     let mut val = 10u32;
     for letter in 'A'..='Z' {
-        if val % 11 == 0 {
+        if val.is_multiple_of(11) {
             val += 1;
         }
         if letter == ch {
@@ -73,13 +73,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_real_iso_6346_numbers() {
+    fn validates_canonical_iso_6346_numbers_and_rejects_bad_digits() {
         // CSQU3054383 is the canonical ISO 6346 specification example
         assert!(validate_container_no("CSQU3054383"));
+        assert!(validate_container_no(" csqu3054383 "));
         assert!(!validate_container_no("CSQU3054384"));
         assert!(!validate_container_no("SHORT123"));
+        assert!(!validate_container_no("123U3054383"));
+        assert!(!validate_container_no("CSQU30543AB"));
+    }
 
-        let generated = make_valid_container_no("MSKU", 907032);
-        assert!(validate_container_no(&generated));
+    #[test]
+    fn handles_remainder_ten_check_digit_mapping_to_zero() {
+        // Find a serial where sum % 11 == 10 and verify check digit maps to 0
+        let mut found_rem_ten = false;
+        for serial in 0..500u32 {
+            let prefix10 = format!("MSKU{:06}", serial);
+            let chars: Vec<char> = prefix10.chars().collect();
+            let sum: u32 = chars
+                .iter()
+                .enumerate()
+                .map(|(i, c)| char_value(*c).unwrap() * (1u32 << i))
+                .sum();
+            if sum % 11 == 10 {
+                found_rem_ten = true;
+                assert_eq!(compute_check_digit(&prefix10), Some(0));
+                let full = make_valid_container_no("MSKU", serial);
+                assert!(full.ends_with('0'));
+                assert!(validate_container_no(&full));
+                break;
+            }
+        }
+        assert!(found_rem_ten, "expected at least one remainder-10 serial");
+    }
+
+    #[test]
+    fn generator_produces_always_valid_11_char_codes() {
+        for serial in [0u32, 1, 907032, 999999] {
+            let code = make_valid_container_no("CMAU", serial);
+            assert_eq!(code.len(), 11);
+            assert!(validate_container_no(&code));
+        }
     }
 }
